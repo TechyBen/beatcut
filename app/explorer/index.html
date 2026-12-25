@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>beatcut — scene explorer</title>
+<style>
+  :root { --bg:#111; --card:#1c1c1c; --line:#333; --text:#ddd; --dim:#888; --hot:#ff5a36; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:var(--bg); border-bottom:1px solid var(--line);
+           display:flex; gap:16px; align-items:center; padding:10px 16px; }
+  header h1 { font-size:15px; margin:0; font-weight:600; }
+  #player { width:360px; aspect-ratio:720/406; background:#000; display:block; }
+  .controls { display:flex; flex-direction:column; gap:6px; }
+  .controls div { display:flex; gap:6px; }
+  button { background:#262626; color:var(--text); border:1px solid #444; border-radius:4px; padding:4px 10px; cursor:pointer; font:inherit; }
+  button:hover { border-color:#777; }
+  #status { color:var(--dim); font-size:12px; }
+  #now { font-variant-numeric:tabular-nums; }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:10px; padding:16px; }
+  .card { background:var(--card); border:2px solid transparent; border-radius:6px; overflow:hidden; cursor:grab; user-select:none; }
+  .card.dragging { opacity:.35; }
+  .card.over { border-color:#888; }
+  .card.playing { border-color:var(--hot); }
+  .card video { width:100%; display:block; aspect-ratio:720/406; background:#000; pointer-events:none; }
+  .meta { display:flex; align-items:center; gap:8px; padding:4px 8px; }
+  .pos { color:var(--dim); font-variant-numeric:tabular-nums; width:2.2em; }
+  .name { font-weight:600; }
+  .meta .sp { flex:1; }
+  .meta button { padding:0 6px; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <video id="player" muted playsinline></video>
+  <div class="controls">
+    <h1>Scene explorer</h1>
+    <div>
+      <button id="play">Play order</button>
+      <button id="stop">Stop</button>
+      <button id="reset">Reset to original</button>
+    </div>
+    <a href="../sequencer/" style="color:#aaa">Open the sequencer →</a>
+    <span id="now"></span>
+    <span id="status"></span>
+  </div>
+</header>
+<div id="grid"></div>
+<script type="module">
+import { loadProject, sceneLabel, sceneVideoURL, save as saveFile, SANDBOX } from '../project.js';
+let P, ORIGINAL = [], order = [];
+const src = n => sceneVideoURL(P.scenes, n);
+const label = n => sceneLabel(P.info, n);
+const grid = document.getElementById('grid');
+const player = document.getElementById('player');
+const statusEl = document.getElementById('status');
+const nowEl = document.getElementById('now');
+
+async function load() {
+  P = await loadProject();
+  ORIGINAL = P.allIds.slice(); order = P.order.slice();
+  document.title = `${P.project.title || 'beatcut'} — scene explorer`;
+  render();
+  statusEl.textContent = SANDBOX ? 'sandbox: saves to order_sandbox.json' : 'saves to order.json';
+}
+
+async function save() {
+  const r = await saveFile('order', { order });
+  statusEl.textContent = r.ok ? `saved ${new Date().toLocaleTimeString()}` : 'save failed';
+}
+
+function render() {
+  grid.innerHTML = '';
+  order.forEach((n, i) => {
+    const c = document.createElement('div');
+    c.className = 'card'; c.dataset.i = i;
+    c.innerHTML = `<video src="${src(n)}#t=2" muted loop playsinline preload="metadata"></video>
+      <div class="meta"><span class="pos">${i+1}.</span><span class="name">scene ${label(n)}</span><span class="sp"></span>
+      <button data-a="-1" title="Move earlier">◀</button><button data-a="1" title="Move later">▶</button><button data-a="p" title="Play from here">play</button></div>`;
+    const v = c.querySelector('video');
+    c.addEventListener('mouseenter', () => { v.currentTime = 0; v.play(); });
+    c.addEventListener('mouseleave', () => { v.pause(); v.currentTime = 2; });
+    c.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      e.preventDefault();
+      drag = {from:i, card:c, x:e.clientX, y:e.clientY, moved:false};
+    });
+    c.querySelectorAll('button').forEach(b => b.addEventListener('click', ev => {
+      ev.stopPropagation();
+      if (b.dataset.a === 'p') playFrom(i);
+      else move(i, Math.max(0, Math.min(order.length - 1, i + +b.dataset.a)));
+    }));
+    grid.appendChild(c);
+  });
+  markPlaying();
+}
+
+// Pointer dragging: press on a card, drag onto another card, release.
+let drag = null;
+function cardAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el && el.closest('.card');
+}
+window.addEventListener('pointermove', e => {
+  if (!drag) return;
+  if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+  drag.moved = true; drag.card.classList.add('dragging');
+  grid.querySelectorAll('.over').forEach(c => c.classList.remove('over'));
+  const t = cardAt(e.clientX, e.clientY);
+  if (t && t !== drag.card) t.classList.add('over');
+});
+window.addEventListener('pointerup', e => {
+  if (!drag) return;
+  const d = drag; drag = null;
+  d.card.classList.remove('dragging');
+  grid.querySelectorAll('.over').forEach(c => c.classList.remove('over'));
+  const t = d.moved && cardAt(e.clientX, e.clientY);
+  if (t) move(d.from, +t.dataset.i);
+});
+
+function move(from, to) {
+  if (from === to || isNaN(from)) return;
+  const [n] = order.splice(from, 1);
+  order.splice(to, 0, n);
+  if (playIdx >= 0) playIdx = order.indexOf(playingScene);
+  render(); save();
+}
+
+// Play-through of the current order, back to back.
+let playIdx = -1, playingScene = null;
+function playFrom(i) {
+  playIdx = i; playingScene = order[i];
+  player.src = src(playingScene); player.play();
+  nowEl.textContent = `${i+1} / ${order.length}: scene ${label(playingScene)}`;
+  markPlaying();
+}
+function stop() { playIdx = -1; playingScene = null; player.pause(); nowEl.textContent = ''; markPlaying(); }
+function markPlaying() {
+  [...grid.children].forEach((c, i) => c.classList.toggle('playing', i === playIdx));
+}
+player.addEventListener('ended', () => {
+  if (playIdx < 0) return;
+  if (playIdx + 1 < order.length) playFrom(playIdx + 1); else stop();
+});
+document.getElementById('play').onclick = () => playFrom(0);
+document.getElementById('stop').onclick = stop;
+document.getElementById('reset').onclick = () => {
+  if (!confirm('Put the scenes back in their original order?')) return;
+  order = ORIGINAL.slice(); stop(); render(); save();
+};
+load();
+</script>
+</body>
+</html>

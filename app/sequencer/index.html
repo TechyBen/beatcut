@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>beatcut — sequencer</title>
+<style>
+  :root { --bg:#111; --panel:#181818; --line:#2c2c2c; --text:#ddd; --dim:#888; --hot:#ff5a36; --warn:#f0a040; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:13px/1.35 system-ui, sans-serif; }
+  button, select, input { background:#242424; color:var(--text); border:1px solid #444; border-radius:4px; padding:2px 6px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:#777; } button:disabled { opacity:.3; cursor:default; }
+  input[type=number] { width:58px; } input.pin { width:70px; }
+  input.bad { border-color:var(--warn); color:var(--warn); }
+  input.pinned { color:var(--dim); border-style:dashed; }
+  a { color:#aaa; }
+  .dim { color:var(--dim); }
+  header { position:sticky; top:0; z-index:5; background:var(--bg); border-bottom:1px solid var(--line); padding:8px 12px; }
+  .top { display:flex; gap:14px; align-items:flex-start; }
+  #screen { width:420px; background:#000; display:block; }
+  .side { display:flex; flex-direction:column; gap:5px; min-width:0; flex:1; }
+  .side h1 { font-size:15px; margin:0; }
+  .row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  #pos { font-variant-numeric:tabular-nums; font-size:14px; }
+  #strip { width:100%; height:60px; display:block; margin-top:8px; cursor:pointer; background:#0b0b0b; }
+  main { display:flex; gap:12px; padding:10px 12px 40px; align-items:flex-start; }
+  #list { flex:1; min-width:0; }
+  /* one compact line per scene */
+  .scene { display:flex; align-items:center; gap:8px; padding:3px 6px; border:1px solid transparent; border-bottom-color:#222; cursor:pointer; white-space:nowrap; }
+  .scene:hover { background:#1a1a1a; }
+  .scene.sel { border-color:#555; background:#1d1d1d; }
+  .scene.cur { box-shadow: inset 3px 0 var(--hot); }
+  .scene img { width:64px; display:block; }
+  .scene .n { font-variant-numeric:tabular-nums; display:flex; align-items:center; justify-content:space-between; width:62px; }
+  .scene .n button { padding:0 3px; font-size:9px; margin:0 2px; }
+  .scene .name { width:64px; } .scene .start { width:64px; font-variant-numeric:tabular-nums; color:var(--dim); }
+  .scene .chips { overflow:hidden; text-overflow:ellipsis; color:#9a9a9a; font-size:12px; flex:1; min-width:0; }
+  .chip { display:inline-block; padding:0 5px; margin-right:3px; border-radius:8px; background:#262626; }
+  .loopbtn.on { background:var(--hot); color:#111; border-color:var(--hot); }
+  /* inspector for the selected scene */
+  #insp { width:340px; flex:none; position:sticky; top:var(--head, 300px); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:8px 10px; }
+  #insp h2 { font-size:14px; margin:0 0 6px; display:flex; gap:8px; align-items:center; }
+  #insp h2 img { width:80px; }
+  details { border-top:1px solid var(--line); padding:5px 0; }
+  summary { cursor:pointer; color:#bbb; font-weight:600; }
+  .grid { display:grid; grid-template-columns:72px 1fr; gap:5px 8px; align-items:center; margin-top:6px; }
+  .grid label { color:var(--dim); }
+  .cyc { min-width:44px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <canvas id="screen"></canvas>
+    <div class="side">
+      <h1 id="title">beatcut</h1>
+      <div class="row"><button id="play">Play</button><button id="restart">From start</button><span id="pos"></span></div>
+      <div class="row"><button id="render" title="Render the whole song to renders/render_vN.mp4 (plus frames and a frame list for other tools)">Render</button>
+        <select id="fps" title="Render frame rate"><option>24</option><option selected>30</option><option>60</option></select> fps
+        <span id="rstatus" class="dim"></span></div>
+      <div class="row dim" id="info"></div>
+      <div class="row"><span id="hover" class="dim"></span><span id="picked"></span></div>
+      <div class="row dim" id="load"></div>
+      <div class="row dim" id="status"></div>
+      <div class="row dim">Space play/pause · ↑↓ select scene · click a row to edit it · click the strip to jump and pick a beat for a pin ·
+        <a href="../explorer/">explorer</a></div>
+    </div>
+  </div>
+  <canvas id="strip" height="60"></canvas>
+</header>
+<main>
+  <div id="list"></div>
+  <aside id="insp"></aside>
+</main>
+<script type="module">
+import { loadProject, sceneLabel, frameURL, save as saveFile, SANDBOX } from '../project.js';
+import { MODES, defaultBlock, layout, frameAt, speedOf, clipLength, parseBarBeat, barBeatText } from './playback.js';
+import { FLIPS, MIRRORS, TILES, SHOWS, BLENDS, ovAmount, drawFrame } from './effects.js';
+
+const $ = id => document.getElementById(id);
+const CYCLES = [0.5, 1, 2, 4, 8, 16, 32, 64];
+const STRETCHES = [1 / 3, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];         // stored as stretch, shown as speed = 1/stretch
+const speedLabel = s => `${+(1 / s).toFixed(s > 6 ? 3 : 2)}×`;
+const FLIP_ICON = { none: '–', h: '↔', v: '↕', hv: '↻' };
+const TEXT_KEYS = ['mode', 'flip', 'mirror', 'ovShow', 'ovFlip', 'ovMirror', 'ovBlend'];
+
+let P, grid, order, settings, W, H, blocks = [], laid = [], sel = 0, loopIndex = -1, version = 0;
+const audio = new Audio();
+audio.preload = 'auto';
+audio.muted = new URLSearchParams(location.search).has('nomusic');
+const sctx = $('screen').getContext('2d'), strip = $('strip'), tctx = strip.getContext('2d');
+const label = id => sceneLabel(P.info, id);
+const fURL = (id, f) => frameURL(P.info, P.scenes, id, f);
+
+// ---------- data ----------
+async function init() {
+  P = await loadProject();
+  ({ grid, order, settings } = P);
+  W = P.info.width; H = P.info.height;
+  $('screen').width = W; $('screen').height = H;
+  $('title').textContent = `${P.project.title || 'beatcut'} — sequencer`;
+  document.title = `${P.project.title || 'beatcut'} — sequencer`;
+  audio.src = '/project/' + P.project.song.split('/').map(encodeURIComponent).join('/');
+  recompute(); renderList(); renderInspector(); drawStrip();
+  $('status').textContent = SANDBOX ? 'sandbox: saves to *_sandbox.json' : 'saves to timeline.json / order.json';
+  preload();
+  requestAnimationFrame(tick);
+}
+function recompute() {
+  version++;
+  blocks = order.map(id => {
+    const s = P.scenes.get(id);
+    return Object.assign(defaultBlock(id, s.frames, P.info.fps), settings[id] || {}, { scene: id, frames: s.frames, fps: P.info.fps });
+  });
+  laid = layout(blocks);
+  const total = laid.reduce((a, L) => a + L.beats, 0) / 4, songBars = grid.bar_starts.length;
+  $('info').innerHTML = `${grid.bpm.toFixed(1)} BPM · scenes fill <b style="color:${total > songBars ? 'var(--warn)' : 'inherit'}">${total}</b> of ${songBars} bars`;
+}
+let saveTimer = 0;
+function saveSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const r = await saveFile('timeline', { settings });
+    $('status').textContent = r.ok ? `saved ${new Date().toLocaleTimeString()}` : 'save failed';
+  }, 300);
+}
+
+// One place that changes a setting. live = still typing: refresh text only, never rebuild controls.
+function setKey(i, key, raw, live) {
+  const b = laid[i].block, id = b.scene;
+  const s = Object.assign({}, settings[id]);
+  if (key === 'pinStart' || key === 'pinEnd') {
+    const txt = String(raw).trim(), beats = txt === '' ? null : parseBarBeat(txt);
+    if (txt !== '' && beats == null) return false;               // not a bar.beat yet
+    s[key] = beats;
+  } else {
+    const v = TEXT_KEYS.includes(key) ? raw : parseFloat(raw);
+    if (typeof v === 'number' && (!isFinite(v) || (key === 'bars' && v <= 0))) return false;
+    s[key] = v;
+    if (key === 'stretch') {
+      // in/out stay on the same footage, and the scene gets longer/shorter by the same amount
+      const k = v / b.stretch;
+      s.inS = b.inS * k; s.outS = b.outS * k;
+      s.bars = Math.max(0.25, Math.round(b.bars * k * 4) / 4);
+      s.cycle = CYCLES.reduce((best, c) => Math.abs(Math.log(c / (b.cycle * k))) < Math.abs(Math.log(best / (b.cycle * k))) ? c : best);
+    }
+    const len = clipLength(Object.assign({}, b, s));
+    s.inS = Math.min(Math.max(0, s.inS ?? b.inS), len);
+    s.outS = Math.min(Math.max(0, s.outS ?? b.outS), len);
+  }
+  settings[id] = s;
+  recompute();
+  if (live) { updateRows(); updateInspector(); } else { updateRows(); renderInspector(); }
+  drawStrip(); saveSoon();
+  return true;
+}
+
+// ---------- list: one compact line per scene ----------
+function chips(L) {
+  const b = L.block, c = [];
+  if (b.stretch !== 1) c.push(speedLabel(b.stretch));
+  if (b.pinStart != null || b.pinEnd != null) c.push('📌' + [b.pinStart, b.pinEnd].map(x => x == null ? '' : barBeatText(x)).join('–'));
+  if (b.flip && b.flip !== 'none') c.push(FLIP_ICON[b.flip]);
+  if (b.mirror && b.mirror !== 'none') c.push('◇ ' + b.mirror);
+  if (+(b.tiles || 1) > 1) c.push(`⊞${b.tiles}`);
+  if (b.ov) c.push(`+${label(b.ov)} ${b.ovShow || 'checker'}${b.ovBlend && b.ovBlend !== 'source-over' ? ' ' + BLENDS[b.ovBlend] : ''} ${ovAmount(b)}%`);
+  return c.map(x => `<span class="chip">${x}</span>`).join('');
+}
+function renderList() {
+  const list = $('list');
+  list.innerHTML = '';
+  laid.forEach((L, i) => {
+    const b = L.block, r = document.createElement('div');
+    r.className = 'scene'; r.dataset.i = i;
+    r.innerHTML = `<img src="${fURL(b.scene, Math.floor(b.frames / 2))}" loading="lazy" style="height:${Math.round(64 * H / W)}px">
+      <span class="n"><button data-mv="-1" title="Move earlier" ${i === 0 ? 'disabled' : ''}>▲</button>${i + 1}<button data-mv="1" title="Move later" ${i === laid.length - 1 ? 'disabled' : ''}>▼</button></span>
+      <span class="name">scene ${label(b.scene)}</span><span class="start"></span>
+      <input type="number" data-k="bars" min="0.25" step="0.25" title="Length in bars">
+      <button class="match" title="Set the bars to the clip's in→out length at its speed, nearest beat">match</button>
+      <select data-k="mode" title="Playback mode">${Object.entries(MODES).map(([m, d]) => `<option value="${m}" title="${d}">${m}</option>`).join('')}</select>
+      <button class="loopbtn" title="Repeat this scene (and its music) while you tweak it">loop</button>
+      <span class="chips"></span>`;
+    r.addEventListener('click', e => { if (!e.target.closest('button,select,input')) select(i); });
+    r.querySelectorAll('[data-mv]').forEach(btn => btn.onclick = () => moveScene(i, +btn.dataset.mv));
+    r.querySelector('.loopbtn').onclick = () => toggleLoop(i);
+    r.querySelector('.match').onclick = () => {
+      const blk = laid[i].block;
+      setKey(i, 'bars', Math.max(0.25, Math.round((blk.outS - blk.inS) / grid.beat) / 4), false);
+    };
+    const bars = r.querySelector('[data-k=bars]');
+    bars.addEventListener('input', () => setKey(i, 'bars', bars.value, true));
+    bars.addEventListener('change', () => setKey(i, 'bars', bars.value, false));
+    bars.addEventListener('focus', () => select(i, true));
+    const mode = r.querySelector('[data-k=mode]');
+    mode.addEventListener('change', () => { select(i, true); setKey(i, 'mode', mode.value, false); });
+    list.appendChild(r);
+  });
+  updateRows();
+}
+function updateRows() {
+  [...$('list').children].forEach((r, i) => {
+    const L = laid[i]; if (!L) return;
+    const b = L.block;
+    r.classList.toggle('sel', i === sel);
+    r.querySelector('.start').textContent = `bar ${barBeatText(L.startBeat)}`;
+    const bars = r.querySelector('[data-k=bars]'), pinned = L.filled || L.endPinned;
+    if (document.activeElement !== bars) bars.value = pinned ? +(L.beats / 4).toFixed(2) : b.bars;
+    bars.readOnly = pinned; bars.classList.toggle('pinned', pinned);
+    bars.title = L.endPinned ? "Set by this scene's pinned end" : L.filled ? "Fills up to the next scene's pinned start" : 'Length in bars';
+    r.querySelector('[data-k=mode]').value = b.mode;
+    r.querySelector('.loopbtn').classList.toggle('on', i === loopIndex);
+    r.querySelector('.chips').innerHTML = chips(L);
+  });
+}
+function select(i, keepFocus) {
+  if (i < 0 || i >= laid.length) return;
+  const changed = i !== sel;
+  sel = i; updateRows();
+  if (changed || !keepFocus) renderInspector();
+}
+
+// ---------- inspector: the selected scene's full controls, grouped ----------
+const opts = (o, cur) => Object.entries(o).map(([v, l]) => `<option value="${v}" ${String(v) === String(cur) ? 'selected' : ''}>${l}</option>`).join('');
+const cyc = (k, values, labels, cur, title) =>
+  `<button class="cyc" data-cyc="${k}" data-values='${JSON.stringify(values)}' title="${title} (click: next, shift-click: back)">${labels[values.indexOf(cur)] ?? cur}</button>`;
+const openSections = { timing: true, picture: true, overlay: true };
+function renderInspector() {
+  const L = laid[sel], box = $('insp');
+  if (!L) { box.innerHTML = ''; return; }
+  const b = L.block, len = clipLength(b);
+  const sceneOpts = Object.fromEntries([['0', 'none'], ...P.allIds.map(id => [String(id), `scene ${label(id)}`])]);
+  box.innerHTML = `
+    <h2><img src="${fURL(b.scene, Math.floor(b.frames / 2))}"> ${sel + 1}. scene ${label(b.scene)} <span class="dim" id="i-start"></span></h2>
+    <details data-sec="timing" ${openSections.timing ? 'open' : ''}><summary>Timing</summary><div class="grid">
+      <label>pin start</label><span><input class="pin" data-k="pinStart" placeholder="bar.beat" value="${b.pinStart != null ? barBeatText(b.pinStart) : ''}" title="Start exactly on this beat, e.g. 36.1 (blank = none)">
+        end <input class="pin" data-k="pinEnd" placeholder="bar.beat" value="${b.pinEnd != null ? barBeatText(b.pinEnd) : ''}" title="End exactly on this beat (blank = none)"></span>
+      <label>cycle</label><select data-k="cycle" ${b.mode === 'fit' || b.mode === 'play' ? 'disabled' : ''}>${opts(Object.fromEntries(CYCLES.map(c => [c, `${c} beat${c === 1 ? '' : 's'}`])), b.cycle)}</select>
+      <label>speed</label><span><select data-k="stretch">${STRETCHES.map(s => `<option value="${s}" ${Math.abs(s - b.stretch) < 1e-6 ? 'selected' : ''}>${speedLabel(s)}</option>`).join('')}</select>
+        <span class="dim">clip ${len.toFixed(1)} s</span></span>
+      <label>in / out s</label><span><input type="number" data-k="inS" min="0" max="${len}" step="0.25" value="${+b.inS.toFixed(4)}">
+        <input type="number" data-k="outS" min="0" max="${len}" step="0.25" value="${+b.outS.toFixed(4)}"></span>
+      <label>plays at</label><span id="i-plays"></span>
+    </div></details>
+    <details data-sec="picture" ${openSections.picture ? 'open' : ''}><summary>Picture</summary><div class="grid">
+      <label>flip</label>${cyc('flip', Object.keys(FLIPS), Object.keys(FLIPS).map(k => FLIP_ICON[k] + ' ' + (k === 'none' ? '' : FLIPS[k])), b.flip || 'none', 'Flip')}
+      <label>mirror</label><select data-k="mirror">${opts(MIRRORS, b.mirror || 'none')}</select>
+      <label>tiles</label>${cyc('tiles', Object.keys(TILES).map(Number), Object.values(TILES), +(b.tiles || 1), 'Tiles')}
+    </div></details>
+    <details data-sec="overlay" ${openSections.overlay ? 'open' : ''}><summary>Overlay</summary><div class="grid">
+      <label>scene</label><select data-k="ov">${opts(sceneOpts, b.ov || 0)}</select>
+      ${b.ov ? `
+      <label>show</label><select data-k="ovShow">${opts(SHOWS, b.ovShow || 'checker')}</select>
+      <label>blend</label><span><select data-k="ovBlend">${opts(BLENDS, b.ovBlend || 'source-over')}</select>
+        <input type="number" data-k="ovAmount" min="0" max="100" step="5" value="${ovAmount(b)}" title="Amount %">%</span>
+      <label>flip</label>${cyc('ovFlip', Object.keys(FLIPS), Object.keys(FLIPS).map(k => FLIP_ICON[k] + ' ' + (k === 'none' ? '' : FLIPS[k])), b.ovFlip || 'none', 'Overlay flip')}
+      <label>mirror</label><select data-k="ovMirror">${opts(MIRRORS, b.ovMirror || 'none')}</select>
+      <label>tiles</label>${cyc('ovTiles', Object.keys(TILES).map(Number), Object.values(TILES), +(b.ovTiles || 1), 'Overlay tiles')}` : ''}
+    </div></details>`;
+  box.querySelectorAll('details').forEach(d => d.addEventListener('toggle', () => { openSections[d.dataset.sec] = d.open; }));
+  box.querySelectorAll('select[data-k]').forEach(el => el.addEventListener('change', () => setKey(sel, el.dataset.k, el.value, false)));
+  box.querySelectorAll('input[data-k]').forEach(el => {
+    el.addEventListener('input', () => { const ok = setKey(sel, el.dataset.k, el.value, true); if (el.classList.contains('pin')) el.classList.toggle('bad', !ok); });
+    el.addEventListener('change', () => {
+      if (!setKey(sel, el.dataset.k, el.value, true)) return;
+      const k = el.dataset.k, v = settings[laid[sel].block.scene][k];
+      if (el.classList.contains('pin')) el.value = v == null ? '' : barBeatText(v); else if (v != null) el.value = +(+v).toFixed(4);
+    });
+  });
+  box.querySelectorAll('[data-cyc]').forEach(btn => btn.addEventListener('click', e => {
+    const values = JSON.parse(btn.dataset.values), cur = laid[sel].block[btn.dataset.cyc];
+    const i = values.findIndex(v => String(v) === String(cur ?? values[0]));
+    setKey(sel, btn.dataset.cyc, values[(i + (e.shiftKey ? values.length - 1 : 1)) % values.length], false);
+  }));
+  updateInspector();
+}
+function updateInspector() {
+  const L = laid[sel], box = $('insp');
+  if (!L || !box.firstElementChild) return;
+  box.querySelector('#i-start').textContent = `bar ${barBeatText(L.startBeat)} · ${+(L.beats / 4).toFixed(2)} bars`;
+  box.querySelector('#i-plays').textContent = `${speedOf(L.block, grid, L.beats).original.toFixed(2)}× the original`;
+  box.querySelectorAll('.pin').forEach(p => p.classList.toggle('bad', L.conflict && p.value.trim() !== '' || (p.value.trim() !== '' && parseBarBeat(p.value) == null)));
+}
+
+// ---------- reorder (writes the same order.json as the explorer) ----------
+function moveScene(i, d) {
+  const j = i + d;
+  if (j < 0 || j >= order.length) return;
+  [order[i], order[j]] = [order[j], order[i]];
+  if (loopIndex === i) loopIndex = j; else if (loopIndex === j) loopIndex = i;
+  if (sel === i) sel = j; else if (sel === j) sel = i;
+  recompute(); renderList(); renderInspector(); drawStrip();
+  saveFile('order', { order }).then(r => { $('status').textContent = r.ok ? `order saved ${new Date().toLocaleTimeString()}` : 'order save failed'; });
+}
+
+// ---------- frames ----------
+const cache = new Map();
+function img(id, f) {
+  const k = id * 100000 + f;
+  let im = cache.get(k);
+  if (!im) { im = new Image(); im.src = fURL(id, f); cache.set(k, im); }
+  return im;
+}
+async function preload() {
+  const jobs = [];
+  for (const id of order) for (let f = 0; f < P.scenes.get(id).frames; f++) jobs.push([id, f]);
+  const total = jobs.length; let done = 0;
+  const worker = async () => {
+    while (jobs.length) {
+      const [id, f] = jobs.shift(), im = img(id, f);
+      await (im.complete ? Promise.resolve() : new Promise(r => { im.onload = im.onerror = r; }));
+      if (++done % 100 === 0 || done === total) $('load').textContent = done === total ? '' : `loading frames ${done} / ${total}`;
+    }
+  };
+  await Promise.all(Array.from({ length: 12 }, worker));
+}
+const ready = i => i && i.complete && i.naturalWidth;
+const ovFrame = (blk, f) => Math.min(f, P.scenes.get(blk.ov).frames - 1);   // overlay plays in step, clamped to its own length
+
+// ---------- playback ----------
+let lastKey = '', curIndex = -1;
+function draw(t, force) {
+  const fr = frameAt(t, grid, laid);
+  if (!fr) return null;
+  const blk = laid[fr.index].block, key = `${fr.scene}/${fr.frame}/${fr.index}/${version}`;
+  const im = img(fr.scene, fr.frame), ov = blk.ov ? img(blk.ov, ovFrame(blk, fr.frame)) : null;
+  if ((force || key !== lastKey) && ready(im) && (!ov || ready(ov))) { drawFrame(sctx, im, blk, W, H, ov); lastKey = key; }
+  return fr;
+}
+function loopRange() {
+  if (loopIndex < 0 || loopIndex >= laid.length) return null;
+  const a = grid.first_downbeat + laid[loopIndex].startBeat * grid.beat;
+  return [a, a + laid[loopIndex].beats * grid.beat];
+}
+function holdLoop() {
+  const lr = loopRange();
+  if (lr && !audio.paused && (audio.currentTime >= lr[1] || audio.currentTime < lr[0] - 0.05)) audio.currentTime = lr[0];
+}
+setInterval(holdLoop, 10);
+function tick() {
+  holdLoop();
+  const t = audio.currentTime, fr = draw(t);
+  if (fr && fr.index !== curIndex) {
+    curIndex = fr.index;
+    [...$('list').children].forEach((r, i) => r.classList.toggle('cur', i === curIndex));
+  }
+  const beat = (t - grid.first_downbeat) / grid.beat;
+  $('pos').textContent = `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, '0')}  bar ${beat < 0 ? '–' : barBeatText(Math.floor(beat))}${fr ? `  scene ${label(fr.scene)} f${fr.frame}` : ''}`;
+  drawPlayhead(t);
+  requestAnimationFrame(tick);
+}
+function toggleLoop(i) {
+  loopIndex = loopIndex === i ? -1 : i;
+  if (loopIndex >= 0) { audio.currentTime = loopRange()[0]; audio.play(); }
+  updateRows(); drawStrip();
+}
+function togglePlay() { if (audio.paused) audio.play(); else audio.pause(); }
+audio.addEventListener('play', () => $('play').textContent = 'Pause');
+audio.addEventListener('pause', () => $('play').textContent = 'Play');
+$('play').onclick = togglePlay;
+$('restart').onclick = () => { audio.currentTime = 0; audio.play(); };
+window.addEventListener('keydown', e => {
+  if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+  if (e.code === 'ArrowDown') { e.preventDefault(); select(sel + 1); $('list').children[sel]?.scrollIntoView({ block: 'nearest' }); }
+  if (e.code === 'ArrowUp') { e.preventDefault(); select(sel - 1); $('list').children[sel]?.scrollIntoView({ block: 'nearest' }); }
+});
+
+// ---------- strip: bars, stem energy, scene starts, loop range, playhead; hover/click to pick a beat ----------
+let stripBase = null;
+const xOf = t => t / grid.duration * strip.width;
+function stripRows() {
+  const keys = Object.keys(grid.bar_energy || {});
+  const find = w => keys.find(k => k.toLowerCase().includes(w));
+  const picked = [find('drum'), find('bass'), find('vocal')].filter(Boolean);
+  return (picked.length ? picked : keys).slice(0, 3);
+}
+function drawStrip() {
+  if (!grid) return;
+  strip.width = strip.clientWidth * devicePixelRatio; strip.height = 60 * devicePixelRatio;
+  const Wd = strip.width, Hd = strip.height, k = devicePixelRatio;
+  tctx.fillStyle = '#0b0b0b'; tctx.fillRect(0, 0, Wd, Hd);
+  const rows = stripRows(), colours = ['#3a3a3a', '#5a3a2a', '#2a3a5a'], hgt = [20, 12, 10];
+  grid.bar_starts.forEach((t, i) => {
+    const x = xOf(t), w = xOf(t + grid.bar) - x;
+    let base = Hd;
+    rows.forEach((key, r) => {
+      const e = grid.bar_energy[key], v = e[i] / (Math.max(...e) || 1);
+      tctx.fillStyle = colours[r]; tctx.fillRect(x, base - v * hgt[r] * k, w - 1, v * hgt[r] * k); base -= hgt[r] * k;
+    });
+    if (i % 4 === 0) { tctx.fillStyle = '#666'; tctx.font = `${10 * k}px system-ui`; tctx.fillText(i + 1, x + 2, 10 * k); }
+  });
+  laid.forEach(L => {
+    const x = xOf(grid.first_downbeat + L.startBeat * grid.beat);
+    tctx.fillStyle = '#ff5a36'; tctx.fillRect(x, 12 * k, k, Hd);
+    tctx.fillStyle = '#ccc'; tctx.font = `${10 * k}px system-ui`; tctx.fillText(label(L.block.scene), x + 3, 22 * k);
+  });
+  const lr = loopRange();
+  if (lr) { tctx.fillStyle = 'rgba(255,90,54,0.18)'; tctx.fillRect(xOf(lr[0]), 0, xOf(lr[1]) - xOf(lr[0]), Hd); }
+  stripBase = tctx.getImageData(0, 0, Wd, Hd);
+  document.documentElement.style.setProperty('--head', document.querySelector('header').offsetHeight + 10 + 'px');
+}
+function drawPlayhead(t) {
+  if (!stripBase) return;
+  tctx.putImageData(stripBase, 0, 0);
+  tctx.fillStyle = '#fff'; tctx.fillRect(xOf(t), 0, 2 * devicePixelRatio, strip.height);
+}
+let picked = null;
+const beatAtX = x => Math.max(0, Math.round((x / strip.clientWidth * grid.duration - grid.first_downbeat) / grid.beat));
+strip.addEventListener('mousemove', e => { $('hover').textContent = `bar ${barBeatText(beatAtX(e.offsetX))}`; });
+strip.addEventListener('mouseleave', () => { $('hover').textContent = ''; });
+strip.addEventListener('click', e => {
+  const b = beatAtX(e.offsetX);
+  audio.currentTime = grid.first_downbeat + b * grid.beat;
+  picked = b; showPicked();
+});
+function showPicked() {
+  $('picked').innerHTML = picked == null ? '' : `picked <b>${barBeatText(picked)}</b> <span class="dim">· click a pin box to use it</span>`;
+}
+$('insp').addEventListener('focusin', e => {
+  const el = e.target;
+  if (picked == null || !el.classList.contains('pin')) return;
+  el.value = barBeatText(picked); picked = null; showPicked();
+  setKey(sel, el.dataset.k, el.value, true); el.select();
+});
+window.addEventListener('resize', drawStrip);
+
+// ---------- render: every frame drawn with the preview's code, then ffmpeg + the song ----------
+let rendering = false;
+const loaded = async im => { if (!ready(im)) { try { await im.decode(); } catch (e) {} } return im; };
+const postJSON = (u, o) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o) });
+async function renderSong(o = {}) {
+  if (rendering) return null;
+  rendering = true; audio.pause(); $('render').disabled = true;
+  const fps = +$('fps').value, total = Math.min(o.maxFrames ?? Infinity, Math.ceil(grid.duration * fps));
+  const rc = document.createElement('canvas'); rc.width = W; rc.height = H;
+  const rctx = rc.getContext('2d');
+  try {
+    const { dir } = await (await postJSON('/render/start', { sandbox: SANDBOX })).json();
+    const frames = [];
+    for (let k = 0; k < total; k++) {
+      const t = k / fps, fr = frameAt(t, grid, laid), blk = laid[fr.index].block;
+      const im = await loaded(img(fr.scene, fr.frame));
+      const ov = blk.ov ? await loaded(img(blk.ov, ovFrame(blk, fr.frame))) : null;
+      drawFrame(rctx, im, blk, W, H, ov);
+      frames.push({ i: k, t: +t.toFixed(4), index: fr.index, scene: fr.scene, frame: fr.frame, ov: blk.ov || 0 });
+      const jpg = await new Promise(r => rc.toBlob(r, 'image/jpeg', 0.95));
+      await fetch(`/render/frame?d=${dir}&i=${k}`, { method: 'POST', body: jpg });
+      if (k % 15 === 0) { sctx.drawImage(rc, 0, 0); $('rstatus').textContent = `rendering ${dir}: frame ${k + 1} / ${total}`; }
+    }
+    $('rstatus').textContent = `encoding ${dir}.mp4 …`;
+    const scenes = laid.map(L => {
+      const { frames: _f, fps: _p, ...b } = L.block;
+      return { ...b, start: grid.first_downbeat + L.startBeat * grid.beat, end: grid.first_downbeat + (L.startBeat + L.beats) * grid.beat, startBarBeat: barBeatText(L.startBeat) };
+    });
+    const r = await (await postJSON(`/render/finish?d=${dir}`, { fps, width: W, height: H, duration: grid.duration, bpm: grid.bpm,
+      frames_dir: `renders/${dir}_frames/`, scenes, frames })).json();
+    $('rstatus').innerHTML = r.ok ? `done: <a href="/project/${r.file}" target="_blank">${r.file}</a>` : `render failed: ${r.error}`;
+    return r;
+  } finally { rendering = false; $('render').disabled = false; lastKey = ''; }
+}
+$('render').onclick = () => renderSong();
+
+// for tests and headless renders
+window.seq = { audio, render: o => renderSong(o), drawNow: t => draw(t, true), frameAt: t => frameAt(t, grid, laid),
+  get laid() { return laid; }, get grid() { return grid; }, get sel() { return sel; }, get loopIndex() { return loopIndex; } };
+
+init().catch(e => { $('load').textContent = e.message; });
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+# Projects hold other people's footage and music, plus large generated files: never commit them.
+projects/*
+!projects/README.md
+__pycache__/
+*.pyc
+*.tmp
