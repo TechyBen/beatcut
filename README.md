@@ -3,6 +3,8 @@
 Cut a video into its scenes and re-edit them to a song's beat: retime, reverse, scratch and loop each scene on the
 bar grid, add mirrors, tiles and overlay blends, preview live with the music, and render to MP4.
 
+![The sequencer: preview, beat strip, one line per scene, and the inspector for the selected scene](docs/sequencer.png)
+
 ## Setup
 
 Python 3.10+ with `numpy` (and `imageio-ffmpeg` if ffmpeg isn't on your PATH):
